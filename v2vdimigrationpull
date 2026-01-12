@@ -2,288 +2,323 @@ import boto3
 import configparser
 import os
 import csv
+import json
 from datetime import datetime
-
-# Operating systems to EXCLUDE (we want to migrate everything except these)
-excluded_os_patterns = [
-    "Windows-Server-2022",
-    "WindowsServer2022",
-    "Server2022"
-]
-
-# Operating systems to INCLUDE (optional - set to None to include all non-2022)
-included_os_patterns = [
-    "Windows-Server-2019",
-    "WindowsServer2019",
-    "Server2019",
-    "Windows-Server-2016",
-    "WindowsServer2016",
-    "Server2016"
-]
 
 def get_aws_profile():
     """Prompt user to select an AWS profile."""
+    print("\n" + "="*60)
+    print("STEP 1: SELECT AWS PROFILE")
+    print("="*60)
+    
     credentials_path = os.path.expanduser('~/.aws/credentials')
+    print(f"Looking for credentials at: {credentials_path}")
+    
+    if not os.path.exists(credentials_path):
+        print(f"ERROR: Credentials file not found at {credentials_path}")
+        exit(1)
+    
     config = configparser.ConfigParser()
     config.read(credentials_path)
     profiles = config.sections()
     
     if not profiles:
-        print("No AWS profiles found in ~/.aws/credentials")
+        print("ERROR: No AWS profiles found in ~/.aws/credentials")
         exit(1)
     
-    print("Available AWS profiles:")
+    print(f"Found {len(profiles)} profile(s):")
     for idx, profile in enumerate(profiles, 1):
-        print(f"{idx}: {profile}")
+        print(f"  {idx}: {profile}")
     
     while True:
         try:
             choice = int(input("\nEnter the number of the AWS profile you want to use: "))
             if 1 <= choice <= len(profiles):
-                return profiles[choice - 1]
+                selected = profiles[choice - 1]
+                print(f"✓ Selected profile: {selected}")
+                return selected
             else:
-                print("Invalid selection. Please try again.")
+                print(f"Invalid selection. Please enter a number between 1 and {len(profiles)}.")
         except ValueError:
             print("Please enter a valid number.")
         except KeyboardInterrupt:
-            print("\nExiting...")
+            print("\n\nExiting...")
             exit(0)
 
-def get_bundle_info(client, bundle_id, bundle_cache):
-    """Get detailed bundle information including OS, with caching."""
+def get_bundle_details(client, bundle_id, bundle_cache):
+    """Get bundle details with error handling."""
     if bundle_id in bundle_cache:
         return bundle_cache[bundle_id]
     
     try:
+        print(f"    Fetching bundle details for: {bundle_id}")
         response = client.describe_workspace_bundles(BundleIds=[bundle_id])
-        if response['Bundles']:
+        if response.get('Bundles'):
             bundle = response['Bundles'][0]
-            bundle_info = {
-                'name': bundle.get('Name', 'Unknown'),
-                'description': bundle.get('Description', ''),
-                'compute_type': bundle.get('ComputeType', {}).get('Name', 'Unknown'),
-                'image_id': bundle.get('ImageId', 'Unknown'),
-                'owner': bundle.get('Owner', 'Unknown')
-            }
-            bundle_cache[bundle_id] = bundle_info
-            return bundle_info
+            bundle_cache[bundle_id] = bundle
+            print(f"    ✓ Bundle Name: {bundle.get('Name', 'N/A')}")
+            return bundle
     except Exception as e:
-        print(f"Warning: Could not retrieve bundle info for {bundle_id}: {e}")
+        print(f"    ✗ Error fetching bundle {bundle_id}: {e}")
     
-    bundle_cache[bundle_id] = None
-    return None
+    bundle_cache[bundle_id] = {}
+    return {}
 
-def get_image_info(client, image_id, image_cache):
-    """Get detailed image information including OS, with caching."""
+def get_image_details(client, image_id, image_cache):
+    """Get image details with error handling."""
     if image_id in image_cache:
         return image_cache[image_id]
     
     try:
+        print(f"    Fetching image details for: {image_id}")
         response = client.describe_workspace_images(ImageIds=[image_id])
-        if response['Images']:
+        if response.get('Images'):
             image = response['Images'][0]
-            image_info = {
-                'name': image.get('Name', 'Unknown'),
-                'description': image.get('Description', ''),
-                'os': image.get('OperatingSystem', {}).get('Type', 'Unknown'),
-                'state': image.get('State', 'Unknown')
-            }
-            image_cache[image_id] = image_info
-            return image_info
+            image_cache[image_id] = image
+            os_info = image.get('OperatingSystem', {})
+            print(f"    ✓ Image Name: {image.get('Name', 'N/A')}")
+            print(f"    ✓ OS Type: {os_info.get('Type', 'N/A')}")
+            return image
     except Exception as e:
-        print(f"Warning: Could not retrieve image info for {image_id}: {e}")
+        print(f"    ✗ Error fetching image {image_id}: {e}")
     
-    image_cache[image_id] = None
-    return None
+    image_cache[image_id] = {}
+    return {}
 
-def should_include_workspace(bundle_info, image_info):
-    """Determine if workspace should be included based on OS version."""
-    # Combine all relevant strings to search
-    search_strings = []
-    
-    if bundle_info:
-        search_strings.extend([
-            str(bundle_info.get('name', '')),
-            str(bundle_info.get('description', '')),
-            str(bundle_info.get('compute_type', ''))
-        ])
-    
-    if image_info:
-        search_strings.extend([
-            str(image_info.get('name', '')),
-            str(image_info.get('description', '')),
-            str(image_info.get('os', ''))
-        ])
-    
-    combined_string = ' '.join(search_strings).lower()
-    
-    # Check if it matches excluded patterns (Server 2022)
-    for pattern in excluded_os_patterns:
-        if pattern.lower() in combined_string:
-            return False, f"Excluded: {pattern}"
-    
-    # If included_os_patterns is defined, check if it matches any
-    if included_os_patterns:
-        for pattern in included_os_patterns:
-            if pattern.lower() in combined_string:
-                return True, f"Included: {pattern}"
-        # If included patterns are defined but none match, exclude
-        return False, "Does not match included OS patterns"
-    
-    # If no included patterns specified, include everything not excluded
-    return True, "Included: Not Server 2022"
+def flatten_dict(d, parent_key='', sep='_'):
+    """Flatten nested dictionaries for CSV output."""
+    items = []
+    for k, v in d.items():
+        new_key = f"{parent_key}{sep}{k}" if parent_key else k
+        if isinstance(v, dict):
+            items.extend(flatten_dict(v, new_key, sep=sep).items())
+        elif isinstance(v, list):
+            items.append((new_key, json.dumps(v)))
+        else:
+            items.append((new_key, v))
+    return dict(items)
 
 def main():
     # Step 1: Select AWS profile
     selected_profile = get_aws_profile()
-    print(f"\nUsing profile: {selected_profile}")
     
     # Step 2: Initialize Boto3 session
-    session = boto3.Session(profile_name=selected_profile, region_name='ca-central-1')
-    client = session.client('workspaces')
+    print("\n" + "="*60)
+    print("STEP 2: INITIALIZE AWS SESSION")
+    print("="*60)
     
-    # Caches to avoid redundant API calls
+    region = 'ca-central-1'
+    print(f"Region: {region}")
+    print(f"Profile: {selected_profile}")
+    
+    try:
+        session = boto3.Session(profile_name=selected_profile, region_name=region)
+        client = session.client('workspaces')
+        print("✓ Successfully created WorkSpaces client")
+    except Exception as e:
+        print(f"✗ ERROR: Failed to create AWS session: {e}")
+        exit(1)
+    
+    # Test API connectivity
+    print("\nTesting API connectivity...")
+    try:
+        response = client.describe_account()
+        print(f"✓ API connection successful")
+        print(f"  Account modifications: {response.get('DedicatedTenancySupport', 'N/A')}")
+    except Exception as e:
+        print(f"✗ ERROR: Cannot connect to WorkSpaces API: {e}")
+        exit(1)
+    
+    # Step 3: Fetch ALL WorkSpaces
+    print("\n" + "="*60)
+    print("STEP 3: FETCH ALL WORKSPACES")
+    print("="*60)
+    
+    all_workspaces = []
     bundle_cache = {}
     image_cache = {}
     
-    # Step 3: Collect ALL WorkSpaces
-    print("\nFetching all WorkSpaces...")
-    all_workspaces = []
-    paginator = client.get_paginator('describe_workspaces')
-    
     try:
+        paginator = client.get_paginator('describe_workspaces')
+        page_count = 0
+        
+        print("Fetching WorkSpaces (this may take a moment)...")
         for page in paginator.paginate():
-            all_workspaces.extend(page['Workspaces'])
+            page_count += 1
+            workspaces_in_page = len(page.get('Workspaces', []))
+            print(f"  Page {page_count}: Found {workspaces_in_page} WorkSpaces")
+            all_workspaces.extend(page.get('Workspaces', []))
+        
+        print(f"\n✓ Total WorkSpaces found: {len(all_workspaces)}")
+        
     except Exception as e:
-        print(f"Error fetching WorkSpaces: {e}")
+        print(f"✗ ERROR: Failed to fetch WorkSpaces: {e}")
         exit(1)
     
     if not all_workspaces:
-        print("No WorkSpaces found in ca-central-1.")
+        print("\n⚠ WARNING: No WorkSpaces found in this region/account")
+        print("This could mean:")
+        print("  - No WorkSpaces exist in ca-central-1")
+        print("  - Incorrect AWS profile/credentials")
+        print("  - Insufficient IAM permissions")
         exit(0)
     
-    print(f"Found {len(all_workspaces)} total WorkSpaces")
+    # Step 4: Enrich workspace data with bundle and image info
+    print("\n" + "="*60)
+    print("STEP 4: ENRICH WORKSPACE DATA")
+    print("="*60)
     
-    # Step 4: Filter WorkSpaces based on OS
-    print("\nAnalyzing WorkSpaces OS versions...")
-    workspaces_to_migrate = []
-    excluded_workspaces = []
-    os_summary = {}
+    enriched_workspaces = []
     
     for idx, ws in enumerate(all_workspaces, 1):
-        if idx % 10 == 0:
-            print(f"  Processed {idx}/{len(all_workspaces)} WorkSpaces...")
+        print(f"\nProcessing WorkSpace {idx}/{len(all_workspaces)}")
+        print(f"  WorkspaceId: {ws.get('WorkspaceId', 'N/A')}")
+        print(f"  UserName: {ws.get('UserName', 'N/A')}")
+        print(f"  State: {ws.get('State', 'N/A')}")
         
         bundle_id = ws.get('BundleId')
+        if bundle_id:
+            bundle = get_bundle_details(client, bundle_id, bundle_cache)
+            
+            # Add bundle info to workspace
+            ws['Bundle_Name'] = bundle.get('Name', '')
+            ws['Bundle_Description'] = bundle.get('Description', '')
+            ws['Bundle_Owner'] = bundle.get('Owner', '')
+            
+            # Get compute type info
+            compute_type = bundle.get('ComputeType', {})
+            ws['Bundle_ComputeType'] = compute_type.get('Name', '')
+            
+            # Get image info
+            image_id = bundle.get('ImageId')
+            if image_id:
+                image = get_image_details(client, image_id, image_cache)
+                
+                ws['Image_Id'] = image_id
+                ws['Image_Name'] = image.get('Name', '')
+                ws['Image_Description'] = image.get('Description', '')
+                ws['Image_State'] = image.get('State', '')
+                
+                # Get OS info
+                os_info = image.get('OperatingSystem', {})
+                ws['OS_Type'] = os_info.get('Type', '')
         
-        # Get bundle info
-        bundle_info = get_bundle_info(client, bundle_id, bundle_cache)
+        # Flatten the workspace dictionary
+        flat_ws = flatten_dict(ws)
+        enriched_workspaces.append(flat_ws)
         
-        # Get image info if available
-        image_id = bundle_info.get('image_id') if bundle_info else None
-        image_info = get_image_info(client, image_id, image_cache) if image_id else None
-        
-        # Determine if should be included
-        should_include, reason = should_include_workspace(bundle_info, image_info)
-        
-        # Enrich workspace data
-        ws['BundleName'] = bundle_info.get('name', 'Unknown') if bundle_info else 'Unknown'
-        ws['BundleDescription'] = bundle_info.get('description', '') if bundle_info else ''
-        ws['ImageName'] = image_info.get('name', 'Unknown') if image_info else 'Unknown'
-        ws['OperatingSystem'] = image_info.get('os', 'Unknown') if image_info else 'Unknown'
-        ws['FilterReason'] = reason
-        
-        # Track OS distribution
-        os_type = ws['OperatingSystem']
-        os_summary[os_type] = os_summary.get(os_type, 0) + 1
-        
-        if should_include:
-            workspaces_to_migrate.append(ws)
-        else:
-            excluded_workspaces.append(ws)
+        print(f"  ✓ Enriched with {len(flat_ws)} fields")
     
-    print(f"\nFiltering complete:")
-    print(f"  WorkSpaces to migrate: {len(workspaces_to_migrate)}")
-    print(f"  WorkSpaces excluded: {len(excluded_workspaces)}")
+    # Step 5: Write to CSV
+    print("\n" + "="*60)
+    print("STEP 5: WRITE TO CSV FILE")
+    print("="*60)
     
-    if not workspaces_to_migrate:
-        print("\nNo WorkSpaces found matching migration criteria.")
-        print("\nOS Distribution:")
-        for os_type, count in sorted(os_summary.items()):
-            print(f"  {os_type}: {count}")
-        exit(0)
-    
-    # Step 5: Write to CSV files
     output_dir = r"C:\temp"
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    os.makedirs(output_dir, exist_ok=True)
+    output_file = os.path.join(output_dir, f"all_workspaces_{timestamp}.csv")
     
-    # Define important columns to appear first
+    # Create directory if it doesn't exist
+    print(f"Output directory: {output_dir}")
+    if not os.path.exists(output_dir):
+        print(f"Creating directory: {output_dir}")
+        os.makedirs(output_dir, exist_ok=True)
+    else:
+        print(f"✓ Directory exists")
+    
+    # Collect all possible column names
+    all_columns = set()
+    for ws in enriched_workspaces:
+        all_columns.update(ws.keys())
+    
+    # Define priority columns (ones you'll want to see first)
     priority_columns = [
-        'WorkspaceId', 
+        'WorkspaceId',
         'UserName',
         'State',
-        'BundleName',
-        'OperatingSystem',
-        'ImageName',
+        'Bundle_Name',
+        'OS_Type',
+        'Image_Name',
         'ComputerName',
         'IpAddress',
         'DirectoryId',
-        'FilterReason'
+        'BundleId',
+        'Image_Id'
     ]
     
-    # Write migration file
-    migration_file = os.path.join(output_dir, f"migration_{timestamp}.csv")
-    write_csv(workspaces_to_migrate, migration_file, priority_columns)
+    # Order columns: priority first, then alphabetically
+    remaining_columns = sorted(all_columns - set(priority_columns))
+    header = [col for col in priority_columns if col in all_columns] + remaining_columns
     
-    # Write excluded file for reference
-    excluded_file = os.path.join(output_dir, f"excluded_{timestamp}.csv")
-    write_csv(excluded_workspaces, excluded_file, priority_columns)
+    print(f"\nWriting {len(enriched_workspaces)} WorkSpaces to CSV...")
+    print(f"Total columns: {len(header)}")
     
-    # Step 6: Print summary
-    print(f"\n{'='*60}")
-    print(f"SUCCESS: Files created")
-    print(f"{'='*60}")
-    print(f"\nMigration file: {migration_file}")
-    print(f"Excluded file:  {excluded_file}")
-    print(f"\nSummary:")
-    print(f"  Total WorkSpaces analyzed: {len(all_workspaces)}")
-    print(f"  WorkSpaces to migrate: {len(workspaces_to_migrate)}")
-    print(f"  WorkSpaces excluded: {len(excluded_workspaces)}")
-    print(f"\nOS Distribution:")
-    for os_type, count in sorted(os_summary.items()):
-        print(f"  {os_type}: {count}")
-
-def write_csv(data, filename, priority_columns):
-    """Write workspace data to CSV file."""
-    if not data:
-        return
-    
-    # Get all possible keys
-    all_keys = set()
-    for ws in data:
-        all_keys.update(ws.keys())
-    
-    # Order: priority columns first, then alphabetically sorted remaining columns
-    remaining_keys = sorted(all_keys - set(priority_columns))
-    header = [col for col in priority_columns if col in all_keys] + remaining_keys
-    
-    with open(filename, mode='w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=header)
-        writer.writeheader()
+    try:
+        with open(output_file, mode='w', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=header, extrasaction='ignore')
+            writer.writeheader()
+            
+            for ws in enriched_workspaces:
+                writer.writerow(ws)
         
-        for ws in data:
-            # Flatten nested dictionaries for better CSV output
-            row = {}
-            for key in header:
-                value = ws.get(key, "")
-                # Convert nested dicts/lists to strings
-                if isinstance(value, (dict, list)):
-                    value = str(value)
-                row[key] = value
-            writer.writerow(row)
+        print(f"✓ Successfully wrote CSV file")
+        
+    except Exception as e:
+        print(f"✗ ERROR: Failed to write CSV file: {e}")
+        exit(1)
     
-    print(f"  Written: {filename}")
+    # Step 6: Verify file was created
+    print("\n" + "="*60)
+    print("STEP 6: VERIFY OUTPUT FILE")
+    print("="*60)
+    
+    if os.path.exists(output_file):
+        file_size = os.path.getsize(output_file)
+        print(f"✓ File created successfully!")
+        print(f"  Location: {output_file}")
+        print(f"  Size: {file_size:,} bytes")
+        print(f"  WorkSpaces: {len(enriched_workspaces)}")
+        print(f"  Columns: {len(header)}")
+    else:
+        print(f"✗ ERROR: File was not created at {output_file}")
+        exit(1)
+    
+    # Step 7: Summary
+    print("\n" + "="*60)
+    print("SUMMARY")
+    print("="*60)
+    
+    # Count by state
+    state_counts = {}
+    os_counts = {}
+    for ws in enriched_workspaces:
+        state = ws.get('State', 'Unknown')
+        os_type = ws.get('OS_Type', 'Unknown')
+        state_counts[state] = state_counts.get(state, 0) + 1
+        os_counts[os_type] = os_counts.get(os_type, 0) + 1
+    
+    print("\nWorkSpaces by State:")
+    for state, count in sorted(state_counts.items()):
+        print(f"  {state}: {count}")
+    
+    print("\nWorkSpaces by OS Type:")
+    for os_type, count in sorted(os_counts.items()):
+        print(f"  {os_type}: {count}")
+    
+    print("\n" + "="*60)
+    print("COMPLETE!")
+    print("="*60)
+    print(f"\nYou can now open the file in Excel:")
+    print(f"  {output_file}")
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n\nProcess interrupted by user. Exiting...")
+        exit(0)
+    except Exception as e:
+        print(f"\n\n✗ UNEXPECTED ERROR: {e}")
+        import traceback
+        traceback.print_exc()
+        exit(1)
