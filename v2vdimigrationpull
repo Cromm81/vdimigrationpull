@@ -2,82 +2,288 @@ import boto3
 import configparser
 import os
 import csv
+from datetime import datetime
 
-# List of bundle names to filter for
-bundle_name_filters = [
-'DEV-SUPPORT_Bundle_November2022",
-"CMSRA_New",
-"CSMRA_December2022",
-"DEV-SUPPORT_Bundle_January2023",
-"SAP_Dev_Image_Bundle",
-"SAP-Development-Image",
-"SAP-Development-Bundle"
+# Operating systems to EXCLUDE (we want to migrate everything except these)
+excluded_os_patterns = [
+    "Windows-Server-2022",
+    "WindowsServer2022",
+    "Server2022"
+]
 
-# Step 1: List available profiles from ~/.aws/credentials
-credentials_path = os.path.expanduser('~/.aws/credentials')
-config = configparser.ConfigParser()
-config.read(credentials_path)
-profiles = config. sections()
+# Operating systems to INCLUDE (optional - set to None to include all non-2022)
+included_os_patterns = [
+    "Windows-Server-2019",
+    "WindowsServer2019",
+    "Server2019",
+    "Windows-Server-2016",
+    "WindowsServer2016",
+    "Server2016"
+]
 
-print("Available AWS profiles:")
-for idx, profile in enumerate(profiles):
-print(f"{idx+1}: {profile}")
+def get_aws_profile():
+    """Prompt user to select an AWS profile."""
+    credentials_path = os.path.expanduser('~/.aws/credentials')
+    config = configparser.ConfigParser()
+    config.read(credentials_path)
+    profiles = config.sections()
+    
+    if not profiles:
+        print("No AWS profiles found in ~/.aws/credentials")
+        exit(1)
+    
+    print("Available AWS profiles:")
+    for idx, profile in enumerate(profiles, 1):
+        print(f"{idx}: {profile}")
+    
+    while True:
+        try:
+            choice = int(input("\nEnter the number of the AWS profile you want to use: "))
+            if 1 <= choice <= len(profiles):
+                return profiles[choice - 1]
+            else:
+                print("Invalid selection. Please try again.")
+        except ValueError:
+            print("Please enter a valid number.")
+        except KeyboardInterrupt:
+            print("\nExiting...")
+            exit(0)
 
-while True:
-try:
-choice = int(input("Enter the number of the AWS profile you want to use:
-if 1 <= choice <= len(profiles):
-selected_profile = profiles[choice - 1]
-break
-else:
-print("Invalid selection. Please try again.")
-except ValueError:
-print("Please enter a valid number.")
+def get_bundle_info(client, bundle_id, bundle_cache):
+    """Get detailed bundle information including OS, with caching."""
+    if bundle_id in bundle_cache:
+        return bundle_cache[bundle_id]
+    
+    try:
+        response = client.describe_workspace_bundles(BundleIds=[bundle_id])
+        if response['Bundles']:
+            bundle = response['Bundles'][0]
+            bundle_info = {
+                'name': bundle.get('Name', 'Unknown'),
+                'description': bundle.get('Description', ''),
+                'compute_type': bundle.get('ComputeType', {}).get('Name', 'Unknown'),
+                'image_id': bundle.get('ImageId', 'Unknown'),
+                'owner': bundle.get('Owner', 'Unknown')
+            }
+            bundle_cache[bundle_id] = bundle_info
+            return bundle_info
+    except Exception as e:
+        print(f"Warning: Could not retrieve bundle info for {bundle_id}: {e}")
+    
+    bundle_cache[bundle_id] = None
+    return None
 
-# Step 2: Initialize Boto3 session with selected profile and region
-session = boto3.Session(profile_name=selected_profile, region_name='ca-central-1')
-client = session.client('workspaces')
+def get_image_info(client, image_id, image_cache):
+    """Get detailed image information including OS, with caching."""
+    if image_id in image_cache:
+        return image_cache[image_id]
+    
+    try:
+        response = client.describe_workspace_images(ImageIds=[image_id])
+        if response['Images']:
+            image = response['Images'][0]
+            image_info = {
+                'name': image.get('Name', 'Unknown'),
+                'description': image.get('Description', ''),
+                'os': image.get('OperatingSystem', {}).get('Type', 'Unknown'),
+                'state': image.get('State', 'Unknown')
+            }
+            image_cache[image_id] = image_info
+            return image_info
+    except Exception as e:
+        print(f"Warning: Could not retrieve image info for {image_id}: {e}")
+    
+    image_cache[image_id] = None
+    return None
 
-# Step 3: Get bundle IDs matching the specified names
-matching bundle ids = []
-response = client.describe_workspace_bundles()
-for bundle in response['Bundles']:
-if bundle.get('Name', '') in bundle_name_filters:
-matching_bundle_ids.append(bundle['BundleId'])
+def should_include_workspace(bundle_info, image_info):
+    """Determine if workspace should be included based on OS version."""
+    # Combine all relevant strings to search
+    search_strings = []
+    
+    if bundle_info:
+        search_strings.extend([
+            str(bundle_info.get('name', '')),
+            str(bundle_info.get('description', '')),
+            str(bundle_info.get('compute_type', ''))
+        ])
+    
+    if image_info:
+        search_strings.extend([
+            str(image_info.get('name', '')),
+            str(image_info.get('description', '')),
+            str(image_info.get('os', ''))
+        ])
+    
+    combined_string = ' '.join(search_strings).lower()
+    
+    # Check if it matches excluded patterns (Server 2022)
+    for pattern in excluded_os_patterns:
+        if pattern.lower() in combined_string:
+            return False, f"Excluded: {pattern}"
+    
+    # If included_os_patterns is defined, check if it matches any
+    if included_os_patterns:
+        for pattern in included_os_patterns:
+            if pattern.lower() in combined_string:
+                return True, f"Included: {pattern}"
+        # If included patterns are defined but none match, exclude
+        return False, "Does not match included OS patterns"
+    
+    # If no included patterns specified, include everything not excluded
+    return True, "Included: Not Server 2022"
 
-if not matching_bundle_ids:
-print("No matching bundles found in ca-central-1.")
-exit(0)
+def main():
+    # Step 1: Select AWS profile
+    selected_profile = get_aws_profile()
+    print(f"\nUsing profile: {selected_profile}")
+    
+    # Step 2: Initialize Boto3 session
+    session = boto3.Session(profile_name=selected_profile, region_name='ca-central-1')
+    client = session.client('workspaces')
+    
+    # Caches to avoid redundant API calls
+    bundle_cache = {}
+    image_cache = {}
+    
+    # Step 3: Collect ALL WorkSpaces
+    print("\nFetching all WorkSpaces...")
+    all_workspaces = []
+    paginator = client.get_paginator('describe_workspaces')
+    
+    try:
+        for page in paginator.paginate():
+            all_workspaces.extend(page['Workspaces'])
+    except Exception as e:
+        print(f"Error fetching WorkSpaces: {e}")
+        exit(1)
+    
+    if not all_workspaces:
+        print("No WorkSpaces found in ca-central-1.")
+        exit(0)
+    
+    print(f"Found {len(all_workspaces)} total WorkSpaces")
+    
+    # Step 4: Filter WorkSpaces based on OS
+    print("\nAnalyzing WorkSpaces OS versions...")
+    workspaces_to_migrate = []
+    excluded_workspaces = []
+    os_summary = {}
+    
+    for idx, ws in enumerate(all_workspaces, 1):
+        if idx % 10 == 0:
+            print(f"  Processed {idx}/{len(all_workspaces)} WorkSpaces...")
+        
+        bundle_id = ws.get('BundleId')
+        
+        # Get bundle info
+        bundle_info = get_bundle_info(client, bundle_id, bundle_cache)
+        
+        # Get image info if available
+        image_id = bundle_info.get('image_id') if bundle_info else None
+        image_info = get_image_info(client, image_id, image_cache) if image_id else None
+        
+        # Determine if should be included
+        should_include, reason = should_include_workspace(bundle_info, image_info)
+        
+        # Enrich workspace data
+        ws['BundleName'] = bundle_info.get('name', 'Unknown') if bundle_info else 'Unknown'
+        ws['BundleDescription'] = bundle_info.get('description', '') if bundle_info else ''
+        ws['ImageName'] = image_info.get('name', 'Unknown') if image_info else 'Unknown'
+        ws['OperatingSystem'] = image_info.get('os', 'Unknown') if image_info else 'Unknown'
+        ws['FilterReason'] = reason
+        
+        # Track OS distribution
+        os_type = ws['OperatingSystem']
+        os_summary[os_type] = os_summary.get(os_type, 0) + 1
+        
+        if should_include:
+            workspaces_to_migrate.append(ws)
+        else:
+            excluded_workspaces.append(ws)
+    
+    print(f"\nFiltering complete:")
+    print(f"  WorkSpaces to migrate: {len(workspaces_to_migrate)}")
+    print(f"  WorkSpaces excluded: {len(excluded_workspaces)}")
+    
+    if not workspaces_to_migrate:
+        print("\nNo WorkSpaces found matching migration criteria.")
+        print("\nOS Distribution:")
+        for os_type, count in sorted(os_summary.items()):
+            print(f"  {os_type}: {count}")
+        exit(0)
+    
+    # Step 5: Write to CSV files
+    output_dir = r"C:\temp"
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    os.makedirs(output_dir, exist_ok=True)
+    
+    # Define important columns to appear first
+    priority_columns = [
+        'WorkspaceId', 
+        'UserName',
+        'State',
+        'BundleName',
+        'OperatingSystem',
+        'ImageName',
+        'ComputerName',
+        'IpAddress',
+        'DirectoryId',
+        'FilterReason'
+    ]
+    
+    # Write migration file
+    migration_file = os.path.join(output_dir, f"migration_{timestamp}.csv")
+    write_csv(workspaces_to_migrate, migration_file, priority_columns)
+    
+    # Write excluded file for reference
+    excluded_file = os.path.join(output_dir, f"excluded_{timestamp}.csv")
+    write_csv(excluded_workspaces, excluded_file, priority_columns)
+    
+    # Step 6: Print summary
+    print(f"\n{'='*60}")
+    print(f"SUCCESS: Files created")
+    print(f"{'='*60}")
+    print(f"\nMigration file: {migration_file}")
+    print(f"Excluded file:  {excluded_file}")
+    print(f"\nSummary:")
+    print(f"  Total WorkSpaces analyzed: {len(all_workspaces)}")
+    print(f"  WorkSpaces to migrate: {len(workspaces_to_migrate)}")
+    print(f"  WorkSpaces excluded: {len(excluded_workspaces)}")
+    print(f"\nOS Distribution:")
+    for os_type, count in sorted(os_summary.items()):
+        print(f"  {os_type}: {count}")
 
-# Step 4: Collect all WorkSpaces data for the matching bundles
-workspaces_data = []
-paginator = client.get_paginator('describe_workspaces')
-for page in paginator.paginate():
-for ws in page['Workspaces']:
-if ws['BundleId'] in matching_bundle_ids:
-workspaces_data. append(ws)
+def write_csv(data, filename, priority_columns):
+    """Write workspace data to CSV file."""
+    if not data:
+        return
+    
+    # Get all possible keys
+    all_keys = set()
+    for ws in data:
+        all_keys.update(ws.keys())
+    
+    # Order: priority columns first, then alphabetically sorted remaining columns
+    remaining_keys = sorted(all_keys - set(priority_columns))
+    header = [col for col in priority_columns if col in all_keys] + remaining_keys
+    
+    with open(filename, mode='w', newline='', encoding='utf-8') as f:
+        writer = csv.DictWriter(f, fieldnames=header)
+        writer.writeheader()
+        
+        for ws in data:
+            # Flatten nested dictionaries for better CSV output
+            row = {}
+            for key in header:
+                value = ws.get(key, "")
+                # Convert nested dicts/lists to strings
+                if isinstance(value, (dict, list)):
+                    value = str(value)
+                row[key] = value
+            writer.writerow(row)
+    
+    print(f"  Written: {filename}")
 
-if not workspaces_data:
-print("No WorkSpaces found using the specified bundles in ca-central-1.")
-exit(0)
-
-# Step 5: Write to CSV
-output_dir = r"C:\temp"
-output_file = os.path.join(output_dir, "migration.csv")
-os.makedirs(output_dir, exist_ok=True)
-
-# Get all possible keys across all WorkSpaces for the header
-all_keys = set()
-for ws in workspaces_data:
-all_keys.update(ws.keys())
-header = sorted(all_keys)
-
-with open(output_file, mode='w', newline='', encoding='utf-8') as f:
-writer = csv.DictWriter(f, fieldnames=header)
-writer.writeheader()
-for ws in workspaces_data:
-# Ensure all keys are present for each row
-row = {key: ws.get(key, "") for key in header}
-writer.writerow(row)
-
-print(f"\nMigration data has been written to {output_file}")
+if __name__ == "__main__":
+    main()
